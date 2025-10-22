@@ -19,9 +19,10 @@ import {Constants} from "@uniswap/v4-core/test/utils/Constants.sol";
 import {EasyPosm} from "./utils/libraries/EasyPosm.sol";
 import {Deployers} from "./utils/Deployers.sol";
 
-import {Counter} from "../src/Counter.sol";
+import {FlashLoan} from "../src/FlashLoan.sol";
+import {IFlashLoanCallback} from "../src/IFlashLoanCallback.sol";
 
-contract CounterTest is Test, Deployers {
+contract FlashLoanTest is Test, Deployers, IFlashLoanCallback {
     using EasyPosm for IPositionManager;
     using PoolIdLibrary for PoolKey;
     using CurrencyLibrary for Currency;
@@ -32,12 +33,15 @@ contract CounterTest is Test, Deployers {
 
     PoolKey poolKey;
 
-    Counter hook;
+    FlashLoan flashLoan;
     PoolId poolId;
 
     uint256 tokenId;
     int24 tickLower;
     int24 tickUpper;
+
+    uint128 loanAmountReceived;
+    uint128 currentBalance;
 
     function setUp() public {
         // Deploys all required artifacts.
@@ -45,19 +49,10 @@ contract CounterTest is Test, Deployers {
 
         (currency0, currency1) = deployCurrencyPair();
 
-        // Deploy the hook to an address with the correct flags
-        address flags = address(
-            uint160(
-                Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG
-                    | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG
-            ) ^ (0x4444 << 144) // Namespace the hook to avoid collisions
-        );
-        bytes memory constructorArgs = abi.encode(poolManager); // Add all the necessary constructor arguments from the hook
-        deployCodeTo("Counter.sol:Counter", constructorArgs, flags);
-        hook = Counter(flags);
+        flashLoan = new FlashLoan(address(poolManager));
 
         // Create the pool
-        poolKey = PoolKey(currency0, currency1, 3000, 60, IHooks(hook));
+        poolKey = PoolKey(currency0, currency1, 3000, 60, IHooks(address(0)));
         poolId = poolKey.toId();
         poolManager.initialize(poolKey, Constants.SQRT_PRICE_1_1);
 
@@ -85,53 +80,22 @@ contract CounterTest is Test, Deployers {
             block.timestamp,
             Constants.ZERO_BYTES
         );
+        currentBalance = uint128(currency0.balanceOf(address(this)));
     }
 
-    function testCounterHooks() public {
-        // positions were created in setup()
-        assertEq(hook.beforeAddLiquidityCount(poolId), 1);
-        assertEq(hook.beforeRemoveLiquidityCount(poolId), 0);
+    function testFlashLoan() public {
+        address loanCurrency = Currency.unwrap(currency0);
 
-        assertEq(hook.beforeSwapCount(poolId), 0);
-        assertEq(hook.afterSwapCount(poolId), 0);
+        uint128 loanAmount = 10 ether;
+        flashLoan.takeFlashLoan(loanCurrency, loanAmount, address(this));
 
-        // Perform a test swap //
-        uint256 amountIn = 1e18;
-        BalanceDelta swapDelta = swapRouter.swapExactTokensForTokens({
-            amountIn: amountIn,
-            amountOutMin: 0, // Very bad, but we want to allow for unlimited price impact
-            zeroForOne: true,
-            poolKey: poolKey,
-            hookData: Constants.ZERO_BYTES,
-            receiver: address(this),
-            deadline: block.timestamp + 1
-        });
-        // ------------------- //
-
-        assertEq(int256(swapDelta.amount0()), -int256(amountIn));
-
-        assertEq(hook.beforeSwapCount(poolId), 1);
-        assertEq(hook.afterSwapCount(poolId), 1);
+        assertEq(loanAmountReceived, loanAmount);
     }
 
-    function testLiquidityHooks() public {
-        // positions were created in setup()
-        assertEq(hook.beforeAddLiquidityCount(poolId), 1);
-        assertEq(hook.beforeRemoveLiquidityCount(poolId), 0);
-
-        // remove liquidity
-        uint256 liquidityToRemove = 1e18;
-        positionManager.decreaseLiquidity(
-            tokenId,
-            liquidityToRemove,
-            0, // Max slippage, token0
-            0, // Max slippage, token1
-            address(this),
-            block.timestamp,
-            Constants.ZERO_BYTES
-        );
-
-        assertEq(hook.beforeAddLiquidityCount(poolId), 1);
-        assertEq(hook.beforeRemoveLiquidityCount(poolId), 1);
+    function executeFlashLoanCallback() external {
+        require(msg.sender == address(flashLoan), "Not Allowed");
+        loanAmountReceived = uint128(currency0.balanceOf(address(this))) - currentBalance;
+        // transfer back the loan amount
+        currency0.transfer(address(msg.sender), loanAmountReceived);
     }
 }
